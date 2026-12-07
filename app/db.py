@@ -1,4 +1,4 @@
-"""SQLite 数据层：端子分组、实测通断读数、验收单三张表。"""
+"""SQLite 数据层：端子分组、实测通断读数、验收单，以及转接板排线五张表。"""
 from __future__ import annotations
 
 import os
@@ -43,6 +43,65 @@ CREATE TABLE IF NOT EXISTS certificates (
     revoked_at    TEXT,
     revoke_reason TEXT,
     snapshot      TEXT NOT NULL
+);
+
+-- 转接板：夹具测孔（要测的端子组）、可用中转孔、跳线能接的孔对（含成品标记）
+CREATE TABLE IF NOT EXISTS adapter_test_points (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT NOT NULL UNIQUE,
+    group_name TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS adapter_relay_holes (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS adapter_jumpers (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    hole_a     TEXT NOT NULL,
+    hole_b     TEXT NOT NULL,
+    in_stock   INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    UNIQUE (hole_a, hole_b)
+);
+
+-- 现场实报已压接的跳线（排不全也保留）
+CREATE TABLE IF NOT EXISTS adapter_crimp_reports (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    hole_a     TEXT NOT NULL,
+    hole_b     TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (hole_a, hole_b)
+);
+
+-- 接线图：active=现用，superseded=被新图取代，disabled=排不全被停用
+CREATE TABLE IF NOT EXISTS adapter_plans (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    status          TEXT NOT NULL DEFAULT 'active'
+                    CHECK (status IN ('active', 'superseded', 'disabled')),
+    reason          TEXT,
+    relays_snapshot TEXT NOT NULL DEFAULT '[]',
+    created_at      TEXT NOT NULL,
+    closed_at       TEXT
+);
+
+CREATE TABLE IF NOT EXISTS adapter_plan_routes (
+    plan_id    INTEGER NOT NULL REFERENCES adapter_plans(id) ON DELETE CASCADE,
+    test_point TEXT NOT NULL,
+    group_name TEXT NOT NULL,
+    pin        TEXT NOT NULL,
+    relay      TEXT
+);
+
+CREATE TABLE IF NOT EXISTS adapter_plan_jumpers (
+    plan_id         INTEGER NOT NULL REFERENCES adapter_plans(id) ON DELETE CASCADE,
+    hole_a          TEXT NOT NULL,
+    hole_b          TEXT NOT NULL,
+    in_stock        INTEGER NOT NULL,
+    already_crimped INTEGER NOT NULL
 );
 """
 

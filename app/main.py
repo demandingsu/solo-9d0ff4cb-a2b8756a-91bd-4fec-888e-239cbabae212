@@ -1,4 +1,4 @@
-"""FastAPI 入口：无源线束验收服务。/docs 提供交互式演示。"""
+"""FastAPI 入口：无源线束验收 + 转接板排线服务。/docs 提供交互式演示。"""
 from __future__ import annotations
 
 import json
@@ -8,9 +8,16 @@ from typing import Literal
 from fastapi import FastAPI, HTTPException, Response
 from fastapi.responses import RedirectResponse
 
-from . import logic
+from . import adapter, logic
 from .db import connect, init_db
-from .schemas import GroupCreate, ReadingCreate
+from .schemas import (
+    CrimpReportCreate,
+    GroupCreate,
+    JumpersRegister,
+    ReadingCreate,
+    RelayHolesCreate,
+    TestPointCreate,
+)
 
 
 @asynccontextmanager
@@ -21,13 +28,19 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="无源线束验收",
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
     description=(
         "展台装灯前的无源线束验收：按图录入应相通的端子组，逐笔登记两端子通/断读数；"
         "每组内须有实测通路连起所有端子，每两组间须测到断开，证据齐且无冲突才签单；"
         "补记或作废读数后自动重判，失格立即撤单，恢复合格后签新号；"
         "装配台凭单号查询验收单是否有效。"
+        "旧夹具测新线束时加转接板：录入夹具各测孔要测的组、可用中转孔、"
+        "跳线能接的孔对（注明哪些已有成品），自动排出整张接线图"
+        "（每测孔接本组一根针，可直连或经一个中转孔，各路不共用孔），"
+        "列出要现压的跳线与剩余中转孔；补报现场已压跳线后按实物重排，"
+        "每根已压跳线必须用在成品接线中；排不全则保留实报、停用旧图，"
+        "并指出卡住的测孔或跳线。"
     ),
 )
 
@@ -60,6 +73,9 @@ def create_group(body: GroupCreate):
         ]
         if taken:
             raise HTTPException(409, f"端子已属于其他组: {taken}")
+        clash = [t for t in body.terminals if t in adapter.adapter_hole_names(conn)]
+        if clash:
+            raise HTTPException(409, f"端子名与转接板孔位重名: {clash}")
         cur = conn.execute(
             "INSERT INTO groups (name, created_at) VALUES (?, ?)",
             (body.name, logic.utcnow()),
@@ -198,3 +214,221 @@ def get_certificate(number: str):
             "valid": cert["status"] == "valid",
             "snapshot": json.loads(row["snapshot"]) if row["snapshot"] else None,
         }
+
+
+# ---------- 转接板排线 ----------
+
+
+@app.post("/adapter/test-points", status_code=201, tags=["转接板排线"])
+def add_test_point(body: TestPointCreate):
+    """录入夹具测孔及其要测的端子组。孔名全板唯一（不与中转孔、线束针重名）。"""
+    with connect() as conn:
+        if not conn.execute(
+            "SELECT 1 FROM groups WHERE name=?", (body.group,)
+        ).fetchone():
+            raise HTTPException(404, f"端子组不存在: {body.group}")
+        if body.name in adapter.all_hole_names(conn):
+            raise HTTPException(409, f"孔名已被占用: {body.name}")
+        cur = conn.execute(
+            "INSERT INTO adapter_test_points (name, group_name, created_at) "
+            "VALUES (?, ?, ?)",
+            (body.name, body.group, logic.utcnow()),
+        )
+        return {"id": cur.lastrowid, "name": body.name, "group": body.group}
+
+
+@app.post("/adapter/relay-holes", status_code=201, tags=["转接板排线"])
+def add_relay_holes(body: RelayHolesCreate):
+    """批量录入可用的中转孔。孔名全板唯一。"""
+    with connect() as conn:
+        existing = adapter.all_hole_names(conn)
+        taken = [n for n in body.names if n in existing]
+        if taken:
+            raise HTTPException(409, f"孔名已被占用: {taken}")
+        now = logic.utcnow()
+        for name in body.names:
+            conn.execute(
+                "INSERT INTO adapter_relay_holes (name, created_at) VALUES (?, ?)",
+                (name, now),
+            )
+        return {"relays": body.names}
+
+
+@app.post("/adapter/jumpers", tags=["转接板排线"])
+def register_jumpers(body: JumpersRegister):
+    """录入跳线能接的孔对，注明哪些已有成品（in_stock=true 免现压）。
+
+    同一孔对重复录入时更新成品标记。孔对两端须是已登记的孔
+    （测孔、中转孔或线束针）。
+    """
+    with connect() as conn:
+        holes = adapter.all_hole_names(conn)
+        unknown = sorted({h for p in body.pairs for h in (p.hole_a, p.hole_b)} - holes)
+        if unknown:
+            raise HTTPException(409, f"孔对引用了未登记的孔: {unknown}")
+        now = logic.utcnow()
+        out = []
+        for p in body.pairs:
+            a, b = adapter.pair_key(p.hole_a, p.hole_b)
+            row = conn.execute(
+                "SELECT id FROM adapter_jumpers WHERE hole_a=? AND hole_b=?", (a, b)
+            ).fetchone()
+            if row:
+                conn.execute(
+                    "UPDATE adapter_jumpers SET in_stock=? WHERE id=?",
+                    (int(p.in_stock), row["id"]),
+                )
+                created = False
+            else:
+                conn.execute(
+                    "INSERT INTO adapter_jumpers (hole_a, hole_b, in_stock, created_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (a, b, int(p.in_stock), now),
+                )
+                created = True
+            out.append(
+                {"hole_a": a, "hole_b": b, "in_stock": p.in_stock, "created": created}
+            )
+        return {"pairs": out}
+
+
+@app.get("/adapter/board", tags=["转接板排线"])
+def get_board():
+    """整板现状：测孔、中转孔、跳线目录（含成品标记）、实报已压跳线、现用接线图号。"""
+    with connect() as conn:
+        active = conn.execute(
+            "SELECT id FROM adapter_plans WHERE status='active' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        return {
+            "test_points": [
+                dict(r)
+                for r in conn.execute(
+                    'SELECT id, name, group_name AS "group", created_at '
+                    "FROM adapter_test_points ORDER BY id"
+                )
+            ],
+            "relay_holes": [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, name, created_at FROM adapter_relay_holes ORDER BY id"
+                )
+            ],
+            "jumpers": [
+                {
+                    "hole_a": r["hole_a"],
+                    "hole_b": r["hole_b"],
+                    "in_stock": bool(r["in_stock"]),
+                }
+                for r in conn.execute(
+                    "SELECT hole_a, hole_b, in_stock FROM adapter_jumpers ORDER BY id"
+                )
+            ],
+            "crimped_reports": [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, hole_a, hole_b, created_at "
+                    "FROM adapter_crimp_reports ORDER BY id"
+                )
+            ],
+            "active_plan": active["id"] if active else None,
+        }
+
+
+@app.post("/adapter/plan", tags=["转接板排线"])
+def make_plan(response: Response):
+    """按当前板况与实报已压跳线排接线图。
+
+    每个测孔接本组一根针（直连或经一个中转孔），各路不得共用孔，
+    已压跳线必须全部用上。结果与现用图一致则沿用（kept=true）。
+    排不全则 409：实报保留、现用图停用，并指出卡住的测孔或跳线。
+    """
+    with connect() as conn:
+        diagram, detail, kept = adapter.attempt_plan(conn)
+    if diagram is None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "排不全：实报保留"
+                + ("，现用接线图已停用" if detail["disabled_plan"] else ""),
+                **detail,
+            },
+        )
+    response.status_code = 200 if kept else 201
+    return {**diagram, "kept": kept}
+
+
+@app.get("/adapter/plan", tags=["转接板排线"])
+def get_plan():
+    """最新一张接线图（含停用原因）；还没有排过图则 404。"""
+    with connect() as conn:
+        row = conn.execute("SELECT id FROM adapter_plans ORDER BY id DESC LIMIT 1").fetchone()
+        if row is None:
+            raise HTTPException(404, "还没有接线图")
+        return adapter.plan_diagram(conn, row["id"])
+
+
+@app.get("/adapter/plans", tags=["转接板排线"])
+def list_plans():
+    """接线图历史：active=现用，superseded=被取代，disabled=排不全被停用。"""
+    with connect() as conn:
+        return [
+            {
+                "plan_id": r["id"],
+                "status": r["status"],
+                "created_at": r["created_at"],
+                "closed_at": r["closed_at"],
+                "reason": json.loads(r["reason"]) if r["reason"] else None,
+            }
+            for r in conn.execute(
+                "SELECT id, status, created_at, closed_at, reason "
+                "FROM adapter_plans ORDER BY id"
+            )
+        ]
+
+
+@app.post("/adapter/crimped", tags=["转接板排线"])
+def report_crimped(body: CrimpReportCreate, response: Response):
+    """补报现场已压接的跳线，随后按实物重排：每根已压跳线必须用在成品接线中。
+
+    排不全则 409：实报保留、现用图停用，并指出卡住的测孔或跳线。
+    """
+    with connect() as conn:
+        holes = adapter.all_hole_names(conn)
+        unknown = sorted({h for p in body.pairs for h in (p.hole_a, p.hole_b)} - holes)
+        if unknown:
+            raise HTTPException(409, f"孔对引用了未登记的孔: {unknown}")
+        now = logic.utcnow()
+        reported, already = [], []
+        for p in body.pairs:
+            a, b = adapter.pair_key(p.hole_a, p.hole_b)
+            if conn.execute(
+                "SELECT 1 FROM adapter_crimp_reports WHERE hole_a=? AND hole_b=?", (a, b)
+            ).fetchone():
+                already.append([a, b])
+                continue
+            conn.execute(
+                "INSERT INTO adapter_crimp_reports (hole_a, hole_b, created_at) "
+                "VALUES (?, ?, ?)",
+                (a, b, now),
+            )
+            reported.append([a, b])
+        diagram, detail, kept = adapter.attempt_plan(conn)
+    if diagram is None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "排不全：实报已保留"
+                + ("，现用接线图已停用" if detail["disabled_plan"] else ""),
+                "reported": reported,
+                "already_reported": already,
+                "reports_kept": True,
+                **detail,
+            },
+        )
+    response.status_code = 201 if reported else 200
+    return {
+        "reported": reported,
+        "already_reported": already,
+        "kept": kept,
+        "plan": diagram,
+    }

@@ -49,3 +49,76 @@ class ReadingCreate(BaseModel):
         if self.terminal_a == self.terminal_b:
             raise ValueError("两端子不能相同")
         return self
+
+
+# ---------- 转接板排线 ----------
+
+
+class TestPointCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=100, description="测孔名，如 TP1")
+    group: str = Field(min_length=1, max_length=100, description="该测孔要测的端子组名")
+
+    @field_validator("name", "group")
+    @classmethod
+    def not_blank(cls, v: str) -> str:
+        return _clean_terminal(v)
+
+
+class RelayHolesCreate(BaseModel):
+    names: list[str] = Field(min_length=1, description="中转孔名清单")
+
+    @field_validator("names")
+    @classmethod
+    def names_clean(cls, v: list[str]) -> list[str]:
+        names = [_clean_terminal(n) for n in v]
+        if len(set(names)) != len(names):
+            raise ValueError("中转孔名重复")
+        return names
+
+
+class PairIn(BaseModel):
+    hole_a: str = Field(description="孔甲（测孔/中转孔/线束针）")
+    hole_b: str = Field(description="孔乙（测孔/中转孔/线束针）")
+
+    @field_validator("hole_a", "hole_b")
+    @classmethod
+    def hole_not_blank(cls, v: str) -> str:
+        return _clean_terminal(v)
+
+    @model_validator(mode="after")
+    def holes_distinct(self):
+        if self.hole_a == self.hole_b:
+            raise ValueError("孔对两端不能相同")
+        return self
+
+
+class JumperPairIn(PairIn):
+    in_stock: bool = Field(default=False, description="是否已有成品跳线（免现压）")
+
+
+def _unique_pairs(v: list[PairIn]) -> list[PairIn]:
+    seen = set()
+    for p in v:
+        k = tuple(sorted((p.hole_a, p.hole_b)))
+        if k in seen:
+            raise ValueError(f"孔对重复: {list(k)}")
+        seen.add(k)
+    return v
+
+
+class JumpersRegister(BaseModel):
+    pairs: list[JumperPairIn] = Field(min_length=1, description="跳线能接的孔对")
+
+    @field_validator("pairs")
+    @classmethod
+    def pairs_unique(cls, v: list[JumperPairIn]) -> list[JumperPairIn]:
+        return _unique_pairs(v)
+
+
+class CrimpReportCreate(BaseModel):
+    pairs: list[PairIn] = Field(min_length=1, description="现场已压接的跳线孔对")
+
+    @field_validator("pairs")
+    @classmethod
+    def pairs_unique(cls, v: list[PairIn]) -> list[PairIn]:
+        return _unique_pairs(v)
